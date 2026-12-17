@@ -1,11 +1,11 @@
 import asyncio
 import importlib.util
 import json
-from itertools import permutations
 import sys
 import threading
 import time
 from dataclasses import dataclass, replace
+from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,8 +18,14 @@ import open_skydive.agent.task as task_module
 from open_skydive.agent.conversation import Conversation, Instruction
 from open_skydive.agent.event import PointerNotices, TaskEvent
 from open_skydive.agent.model import ModelError, ModelReply, Verdict, VerdictReading
-from open_skydive.agent.reply import load_prompt, parse_reply, reply_schema
-from open_skydive.desktop import ActionRefused, BatchStep, Desktop, PointerProblem
+from open_skydive.agent.reply import Edit, load_prompt, parse_reply, reply_schema
+from open_skydive.desktop import (
+    HELD_DURING_REPLY,
+    ActionRefused,
+    BatchStep,
+    Desktop,
+    PointerProblem,
+)
 from open_skydive.settings import Timings
 
 OBSERVE_WAIT_MS = 1
@@ -102,6 +108,8 @@ class Observation:
     pointer_ready: bool = False
     confirming: object = None
     steps: tuple = ()
+    active: str | None = None
+    batch_size: int = 0
 
     @property
     def key(self):
@@ -121,6 +129,7 @@ class Observation:
 class FakeDesktop:
     def __init__(self):
         self.calls = []
+        self.edits = []
         self.current = Observation()
         self.results = ()
         self.refusals = ()
@@ -166,22 +175,44 @@ class FakeDesktop:
         return observation
 
     def show(
-        self, running, pending=(), results=(), refusals=(), held=None, steps=(), confirming=None
+        self,
+        running,
+        pending=(),
+        results=(),
+        refusals=(),
+        held=None,
+        steps=(),
+        confirming=None,
+        active=None,
+        batch_size=0,
     ):
         self.current = Observation(
-            running=running, pending=pending, held=held, steps=steps, confirming=confirming
+            running=running,
+            pending=pending,
+            held=held,
+            steps=steps,
+            confirming=confirming,
+            active=active,
+            batch_size=batch_size,
         )
         self.results = results
         self.refusals = refusals
 
-    def apply_check(self, reply, observation):
+    def apply_check(self, reply, observation, *, keep_hold=False):
+        self.refuse_if_held(keep_hold=keep_hold)
         self.apply(reply, observation)
         return reply
+
+    def refuse_if_held(self, *, keep_hold):
+        if keep_hold and self.current.held is not None:
+            raise ActionRefused(HELD_DURING_REPLY.format(self.current.held))
 
     def apply(self, reply, observation):
         if self.apply_error is not None:
             raise self.apply_error
         self.calls.append(("apply", reply))
+        if reply.kind == "edit":
+            self.edits.append(reply)
         if reply.kind == "submit":
             self.current = Observation(running=True, pending=tuple(a.id for a in reply.actions))
 
@@ -194,7 +225,9 @@ class FakeDesktop:
     def append_actions(self, actions, observation):
         if self.apply_error is not None:
             raise self.apply_error
+        self.refuse_if_held(keep_hold=True)
         self.calls.append(("append_actions", [a.id for a in actions]))
+        self.edits.append(Edit(kind="edit", set=actions))
         pending = self.current.pending + tuple(a.id for a in actions)
         self.current = Observation(running=True, pending=pending)
 
@@ -341,7 +374,9 @@ class ScriptedModel:
 
 
 class Harness:
-    def __init__(self, record, desktop=None, conversation=None, real=False, max_calls=99):
+    def __init__(
+        self, record, desktop=None, conversation=None, real=False, max_calls=99, lookahead_steps=1
+    ):
         self.desktop = FakeDesktop() if desktop is None else desktop
         self.model = ScriptedModel()
         self.conversation = FakeConversation() if conversation is None else conversation
@@ -357,6 +392,7 @@ class Harness:
             TIMINGS,
             record,
             max_calls=max_calls,
+            lookahead_steps=lookahead_steps,
             pointer_notices=self.pointer_notices,
         )
         self.events = []
@@ -454,9 +490,10 @@ async def test_an_edit_adds_new_steps_to_a_running_batch(h):
     await h.until(lambda: h.desktop.applied(), "submit")
     h.desktop.show(running=True, pending=("b",), results=("a done",))
     await h.reply(2, "edit_c")
-    await h.until(lambda: len(h.desktop.applied()) == 2, "edit")
+    await h.until(lambda: h.desktop.edits, "edit")
 
-    assert h.desktop.applied()[1] == reply_of("edit_c")
+    assert h.desktop.edits == [Edit(kind="edit", set=reply_of("edit_c").set_)]
+    assert ("append_actions", ["c"]) in h.desktop.calls
     assert "stop_batch" not in h.desktop.calls
 
 
@@ -789,6 +826,7 @@ def test_stop_before_the_task_runs_yields_one_stop_event(task_record):
         TIMINGS,
         task_record,
         max_calls=2,
+        lookahead_steps=1,
         pointer_notices=PointerNotices(),
     )
     task.stop()
@@ -1297,14 +1335,17 @@ async def test_notes_of_a_concurrent_decision_reach_the_next_state(h):
 
 
 @scenario
-async def test_the_observe_wait_is_zero_with_pending_input_and_short_otherwise(h):
+async def test_the_observe_wait_is_zero_with_pending_input_or_a_finished_call_and_short_otherwise(
+    h,
+):
     h.desktop.show(running=True, pending=("x",))
     h.task.send(instruction("Write a title"), None)
     await h.reply(1, "continue")
-    await h.until(lambda: len(h.desktop.waits) >= 4, "observes")
+    await h.until(lambda: decided(h, 1) and len(h.desktop.waits) >= 6, "observes")
 
     assert h.desktop.waits[0] == 0.0
-    assert set(h.desktop.waits[1:]) == {OBSERVE_WAIT_MS / 1000}
+    assert h.desktop.waits[1:].count(0.0) == 1
+    assert set(h.desktop.waits[1:]) == {0.0, OBSERVE_WAIT_MS / 1000}
 
 
 @scenario
@@ -1578,7 +1619,7 @@ async def test_a_step_that_fails_during_an_open_stream_is_checked_once_the_reply
 
 
 @scenario
-async def test_a_reply_streamed_while_a_batch_runs_queues_nothing_early(h):
+async def test_a_submit_streamed_while_a_batch_runs_queues_nothing_early(h):
     h.task.send(instruction("Write a title"), None)
     await h.model_called(1)
     await h.model.on_texts[0](open_array("submit_a"))
@@ -1586,8 +1627,295 @@ async def test_a_reply_streamed_while_a_batch_runs_queues_nothing_early(h):
     await h.event("acting")
     h.desktop.show(running=True, pending=("a",), results=("x done",))
     await h.model_called(2)
+    await h.model.on_texts[1](open_array("submit_ab"))
 
-    assert h.model.on_texts[1] is None
+    assert h.desktop.streamed() == [("submit_actions", ["a"])]
+
+
+def decided(h, call_id):
+    return any(e["kind"] == "proposal" and e["call_id"] == call_id for e in recorded(h))
+
+
+async def play_last_of_two(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_ab")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(running=True, active="b", results=("a done",), batch_size=2)
+    await h.model_called(2)
+
+
+@scenario
+async def test_a_lookahead_starts_when_the_last_action_plays(h):
+    await play_last_of_two(h)
+
+    assert "Lookahead: b is the last action of the batch." in h.conversation.states[1]
+    assert "Lookahead" not in h.conversation.states[0]
+
+
+@scenario
+async def test_a_batch_of_one_action_gets_no_lookahead(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_a")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(running=True, active="a", batch_size=1)
+    await asyncio.sleep(0.05)
+
+    assert len(h.model.requests) == 1
+
+
+@scenario
+async def test_one_tail_gets_one_lookahead(h):
+    await play_last_of_two(h)
+    h.model.release(text_of("continue"))
+    await h.until(lambda: decided(h, 2), "continue")
+    h.desktop.show(running=True, active="b", batch_size=2)
+    await asyncio.sleep(0.05)
+
+    assert len(h.model.requests) == 2
+
+
+async def lookahead_covers_the_last_two_actions(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_ab")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(running=True, active="a", pending=("b",), batch_size=3)
+    await h.model_called(2)
+
+    assert "Lookahead: a, b are the last actions of the batch." in h.conversation.states[1]
+
+
+test_a_lookahead_covers_the_last_two_actions_when_set_to_two = scenario(
+    lookahead_covers_the_last_two_actions, lookahead_steps=2
+)
+
+
+@scenario
+async def test_each_new_step_of_a_lookahead_edit_plays_before_the_reply_ends(h):
+    await play_last_of_two(h)
+    await h.model.on_texts[1](open_array("edit_c"))
+
+    assert h.desktop.streamed() == [("append_actions", ["c"])]
+    h.model.release(text_of("edit_c"))
+    await h.until(lambda: decided(h, 2), "proposal")
+    assert h.desktop.streamed() == [("append_actions", ["c"])]
+    assert all(e["kind"] != "reply_refused" for e in recorded(h))
+
+
+@scenario
+async def test_a_streamed_edit_stops_at_a_rewrite_and_applies_it_when_the_reply_ends(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_ab")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(running=True, active="a", pending=("b",), results=("x done",), batch_size=2)
+    await h.model_called(2)
+    rewrite = dict(ACTION_B, text="Final")
+    edit = {"kind": "edit", "plan": GOAL, "set": [ACTION_C, rewrite], "remove": []}
+    await h.model.on_texts[1](json.dumps(edit)[:-2])
+
+    assert h.desktop.streamed() == [("append_actions", ["c"])]
+    h.model.release(json.dumps(edit))
+    await h.until(lambda: len(h.desktop.edits) == 2, "rewrite")
+    assert h.desktop.edits[1] == parse_reply(json.dumps({**edit, "set": [rewrite]}))
+
+
+@scenario
+async def test_an_edit_that_names_a_new_item_before_its_plan_is_applied_when_the_reply_ends(h):
+    await play_last_of_two(h)
+    action = dict(ACTION_C, plan_item_id="extra")
+    plan = [*GOAL, {"id": "extra", "item": "Add text", "instruction_ids": ["1"], "done": False}]
+    text = json.dumps({"kind": "edit", "set": [action], "plan": plan})
+    await h.model.on_texts[1](text[: text.index('"plan"')])
+
+    assert h.desktop.streamed() == []
+    h.model.release(text)
+    await h.until(lambda: ("append_actions", ["c"]) in h.desktop.calls, "the edit")
+    assert all(e["kind"] != "reply_refused" for e in recorded(h))
+
+
+@scenario
+async def test_a_plan_written_after_the_streamed_steps_is_kept(h):
+    await play_last_of_two(h)
+    plan = [dict(GOAL[0], item="Write the agenda title")]
+    text = json.dumps({"kind": "edit", "set": [ACTION_C], "plan": plan})
+    await h.model.on_texts[1](text[: text.index('"plan"')])
+
+    assert h.desktop.streamed() == [("append_actions", ["c"])]
+    h.model.release(text)
+    await h.until(lambda: decided(h, 2), "proposal")
+    changes = [e for e in recorded(h) if e["kind"] == "plan_changed"]
+    assert changes[-1]["items"][0]["item"] == "Write the agenda title"
+    assert all(e["kind"] != "reply_refused" for e in recorded(h))
+
+
+@scenario
+async def test_the_rest_of_a_streamed_edit_cannot_release_a_hold_it_never_saw(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_ab")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(running=True, active="a", pending=("b",), results=("x done",), batch_size=2)
+    await h.model_called(2)
+    edit = {"kind": "edit", "plan": GOAL, "set": [ACTION_C], "remove": ["b"]}
+    await h.model.on_texts[1](json.dumps(edit)[:-16])
+    assert h.desktop.streamed() == [("append_actions", ["c"])]
+    h.desktop.show(False, held="a", pending=("b", "c"), results=("a failed",))
+    await asyncio.sleep(0.05)
+    h.model.release(json.dumps(edit))
+    await h.until(lambda: any(e["kind"] == "reply_refused" for e in recorded(h)), "refusal")
+
+    refused = next(e for e in recorded(h) if e["kind"] == "reply_refused")
+    assert "held at a" in refused["note"]
+    assert h.desktop.edits == [Edit(kind="edit", set=[reply_of("edit_c").set_[0]])]
+
+
+@scenario
+async def test_a_lookahead_step_with_coordinates_is_refused_before_it_plays(h):
+    await play_last_of_two(h)
+    click = {
+        "id": "c",
+        "plan_item_id": "goal",
+        "tool": "click",
+        "x": 10,
+        "y": 20,
+        "button": "left",
+        "count": 1,
+    }
+    edit = {"kind": "edit", "plan": GOAL, "set": [click], "remove": []}
+    await h.model.on_texts[1](json.dumps(edit)[:-16])
+    h.model.release(json.dumps(edit))
+    await h.until(lambda: any(e["kind"] == "reply_refused" for e in recorded(h)), "refusal")
+
+    assert h.desktop.edits == []
+    refused = next(e for e in recorded(h) if e["kind"] == "reply_refused")
+    assert "cannot use coordinates" in refused["note"]
+
+
+@scenario
+async def test_a_lookahead_submit_with_coordinates_is_refused(h):
+    await play_last_of_two(h)
+    h.desktop.show(False, results=("b done",))
+    click = {"id": "c", "plan_item_id": "goal", "tool": "click", "x": 1, "y": 2}
+    submit = {"kind": "submit", "plan": GOAL, "actions": [dict(click, button="left", count=1)]}
+    h.model.release(json.dumps(submit))
+    await h.until(lambda: any(e["kind"] == "reply_refused" for e in recorded(h)), "refusal")
+
+    assert len(h.desktop.applied()) == 1
+    refused = next(e for e in recorded(h) if e["kind"] == "reply_refused")
+    assert "cannot use coordinates" in refused["note"]
+
+
+@scenario
+async def test_an_edit_written_before_a_hold_cannot_release_it(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_ab")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(running=True, pending=("b",), results=("a done",))
+    await h.model_called(2)
+    h.desktop.show(False, held="b", results=("b failed",))
+    await asyncio.sleep(0.05)
+    h.model.release(text_of("edit_c"))
+    await h.until(lambda: any(e["kind"] == "reply_refused" for e in recorded(h)), "refusal")
+
+    assert h.desktop.edits == []
+    refused = next(e for e in recorded(h) if e["kind"] == "reply_refused")
+    assert "held at b" in refused["note"]
+
+
+@scenario
+async def test_an_edit_written_for_one_hold_cannot_release_another(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_ab")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(False, held="a", pending=("b",), results=("a failed",))
+    await h.model_called(2)
+    h.desktop.show(False, held="b", results=("a done", "b failed"))
+    await asyncio.sleep(0.05)
+    h.model.release(text_of("edit_c"))
+    await h.until(lambda: any(e["kind"] == "reply_refused" for e in recorded(h)), "refusal")
+
+    assert h.desktop.edits == []
+    refused = next(e for e in recorded(h) if e["kind"] == "reply_refused")
+    assert "held at b" in refused["note"]
+
+
+@scenario
+async def test_an_edit_written_for_the_current_hold_releases_it(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_ab")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(False, held="a", pending=("b",), results=("a failed",))
+    await h.model_called(2)
+    h.model.release(text_of("edit_c"))
+    await h.until(lambda: h.desktop.edits, "edit")
+
+    assert all(e["kind"] != "reply_refused" for e in recorded(h))
+
+
+@scenario
+async def test_a_lookahead_takes_the_place_of_an_open_progress_check(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_ab")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(running=True, active="a", pending=("b",), results=("x done",), batch_size=2)
+    await h.model_called(2)
+    h.desktop.show(running=True, active="b", results=("a done",), batch_size=2)
+    await h.model_called(3)
+
+    assert "Lookahead" in h.conversation.states[2]
+    await h.until(lambda: h.model.cancelled == 1, "the progress check gives way")
+    decisions = {e["call_id"]: e["decision"] for e in recorded(h) if e["kind"] == "proposal"}
+    assert decisions[2] == "superseded"
+
+
+async def a_check_starts_once_a_slot_frees(h):
+    h.task.send(instruction("Write a title"), None)
+    await h.reply(1, "submit_ab")
+    await h.until(lambda: h.desktop.applied(), "submit")
+    h.desktop.show(running=True, pending=("b",), results=("a done",))
+    await h.model_called(2)
+    h.desktop.show(False, results=("b done",))
+    await asyncio.sleep(0.05)
+    assert len(h.model.requests) == 2
+    h.model.release(text_of("continue"))
+    await h.model_called(3)
+
+    assert "b done" in h.conversation.states[2]
+
+
+test_a_check_starts_once_a_slot_frees = scenario(a_check_starts_once_a_slot_frees, max_calls=1)
+
+
+async def lookahead_edit_after_a_complete_batch(h):
+    await play_last_of_two(h)
+    h.desktop.show(False, results=("b done",))
+    await h.model_called(3)
+    h.model.release(text_of("edit_c"))
+    await h.until(lambda: ("append_actions", ["c"]) in h.desktop.calls, "the edit")
+    await h.until(lambda: h.model.cancelled == 1, "the end check gives way")
+
+    assert all(e["kind"] != "reply_refused" for e in recorded(h))
+    assert [e.get("decision") for e in recorded(h) if e["kind"] == "proposal"] == [
+        "accepted",
+        "superseded",
+        "accepted",
+    ]
+
+
+test_a_lookahead_edit_after_a_complete_batch_plays_and_the_end_check_gives_way = scenario(
+    lookahead_edit_after_a_complete_batch, max_calls=2
+)
+
+
+@scenario
+async def test_a_lookahead_edit_is_refused_once_the_batch_is_held(h):
+    await play_last_of_two(h)
+    h.desktop.show(False, held="b", results=("b failed",))
+    await asyncio.sleep(0.05)
+    h.model.release(text_of("edit_c"))
+    await h.until(lambda: any(e["kind"] == "reply_refused" for e in recorded(h)), "refusal")
+
+    assert h.desktop.edits == []
+    refused = next(e for e in recorded(h) if e["kind"] == "reply_refused")
+    assert "held at b" in refused["note"]
 
 
 @scenario
@@ -1614,8 +1942,12 @@ async def test_a_held_batch_keeps_the_progress_check(h):
     await h.model_called(2)
     h.desktop.show(False, held="b")
     h.model.release(text_of("edit_b"))
-    await h.until(lambda: len(h.desktop.applied()) == 2, "held edit")
+    await h.model_called(3)
+
     assert h.model.cancelled == 0
+    assert len(h.desktop.applied()) == 1
+    refused = next(e for e in recorded(h) if e["kind"] == "reply_refused")
+    assert "held at b" in refused["note"]
 
 
 async def start_compression(h):
@@ -1839,8 +2171,8 @@ async def test_work_starts_during_recorded_speech(h):
             assert h.model.in_flight == 2
     await h.model_called(4)
     h.model.waiting[3].set_result(json.dumps({"kind": "edit", "plan": plan, "set": actions[2:]}))
-    await h.until(lambda: len(h.desktop.applied()) == 2, "color and label edits")
-    first, edit = h.desktop.applied()
+    await h.until(lambda: h.desktop.edits, "color and label edits")
+    (first,), (edit,) = h.desktop.applied(), h.desktop.edits
     assert [a.id for a in first.actions + edit.set_] == [a["id"] for a in actions]
     assert h.model.cancelled == 0
 
@@ -2002,7 +2334,7 @@ def test_five_concurrent_replies_reach_one_drawing(task_record, order):
                 assert "accepted_plan" in state
                 assert "yellow" in json.dumps(h.model.requests[5])
                 h.model.waiting[5].set_result(json.dumps(complete_drawing(accepted)))
-                await h.until(lambda: len(h.desktop.applied()) == 2, "edit")
+                await h.until(lambda: h.desktop.edits, "edit")
             h.desktop.show(False, results=("done",))
             await h.until(
                 lambda: "done"
@@ -2020,15 +2352,16 @@ def test_five_concurrent_replies_reach_one_drawing(task_record, order):
             )
             await h.finished()
             assert h.model.cancelled == 0
-            return h.desktop.applied()
+            return h.desktop.applied(), h.desktop.edits
         finally:
             h.task.stop()
             await h.finished()
 
-    batches = asyncio.run(body())
-    assert [b.kind for b in batches] == (["submit"] if order[0] == 4 else ["submit", "edit"])
-    queue = {a.id: a for a in batches[0].actions}
-    for edit in batches[1:]:
+    applied, edits = asyncio.run(body())
+    assert [b.kind for b in applied if b.kind == "submit"] == ["submit"]
+    assert bool(edits) == (order[0] != 4)
+    queue = {a.id: a for a in applied[0].actions}
+    for edit in edits:
         assert not any(a.tool == "drag" for a in edit.set_)
         queue.update({a.id: a for a in edit.set_})
     assert [a.model_dump() for a in queue.values()] == drawing(5)["actions"]
@@ -2069,14 +2402,14 @@ async def test_a_correction_accepted_mid_stream_withholds_the_remaining_actions(
     await h.model_called(2)
     changed = [dict(GOAL[0], item="Use Agenda", instruction_ids=["1", "2"])]
     h.model.waiting[1].set_result(json.dumps({"kind": "edit", "plan": changed, "set": [ACTION_C]}))
-    await h.until(lambda: h.desktop.applied(), "accepted edit")
+    await h.until(lambda: h.desktop.edits, "accepted edit")
     await h.model.on_texts[0](open_array("submit_ab"))
     h.model.waiting[0].set_result(text_of("submit_ab"))
     await h.until(
         lambda: len([e for e in recorded(h) if e["kind"] == "proposal"]) >= 2, "late proposal"
     )
-    assert h.desktop.streamed() == [("submit_actions", ["a"])]
-    assert [a.id for a in h.desktop.applied()[0].set_] == ["c"]
+    assert h.desktop.streamed() == [("submit_actions", ["a"]), ("append_actions", ["c"])]
+    assert [[a.id for a in edit.set_] for edit in h.desktop.edits] == [["c"]]
     assert h.model.cancelled == 0
 
 
@@ -2134,8 +2467,8 @@ async def test_unfamiliar_identifiers_request_mapping_against_the_current_batch(
     h.model.waiting[2].set_result(
         json.dumps({"kind": "edit", "plan": reply["plan"], "set": reply["actions"][2:]})
     )
-    await h.until(lambda: len(h.desktop.applied()) == 2, "mapped actions")
-    first, edit = h.desktop.applied()
+    await h.until(lambda: h.desktop.edits, "mapped actions")
+    (first,), (edit,) = h.desktop.applied(), h.desktop.edits
     assert [a.tool for a in first.actions + edit.set_] == ["drag", "drag", "click", "click"]
     assert all("new_left" not in text for text in h.conversation.replies)
 

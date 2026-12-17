@@ -6,13 +6,26 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
-from enum import StrEnum
+from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 from dexter_client import StaleFrame, UserTookControl
 
-from open_skydive.agent.calls import SUPERSEDED_NOTE, Call, CallOutput, check_to_supersede
+from open_skydive.agent import stream
+from open_skydive.agent.calls import (
+    SUPERSEDED_NOTE,
+    Call,
+    CallOutput,
+    Confirm,
+    Message,
+    Route,
+    check_to_supersede,
+    ended_batch_checks,
+    observation_fields,
+    progress_checks,
+)
+from open_skydive.agent.compression import Compression
 from open_skydive.agent.conversation import Instruction
 from open_skydive.agent.event import PhaseFilter, PointerNotices, TaskEvent
 from open_skydive.agent.model import ModelError, Purpose, Verdict
@@ -30,13 +43,13 @@ from open_skydive.agent.reply import (
     action_ids,
     parse_reply,
     proposed_actions,
-    streamed_submit,
+    streamed_reply,
 )
 from open_skydive.desktop import ActionRefused, ApprovalStale, report_lines
 from open_skydive.session_record import EventKind, call_fields
 
 if TYPE_CHECKING:
-    from open_skydive.agent.conversation import Conversation, Turn
+    from open_skydive.agent.conversation import Conversation
     from open_skydive.agent.model import Model, ModelReply, VerdictReading
     from open_skydive.agent.reply import DesktopAction
     from open_skydive.desktop import BatchStep, ConfirmRequest, Desktop, Observation
@@ -57,44 +70,6 @@ NO_WAIT_S = 0.0
 MS_PER_S = 1000
 
 
-class Route(StrEnum):
-    VERDICT = "verdict"
-    SPOKEN_VERDICT = "spoken_verdict"
-    ANSWER = "answer"
-    INSTRUCTION = "instruction"
-
-
-@dataclass(frozen=True)
-class _Message:
-    instruction: Instruction
-    question_id: str | None
-
-
-@dataclass(frozen=True)
-class _Screen:
-    state: str
-    jpeg: bytes
-
-
-def observation_fields(observation: Observation) -> dict:
-    confirming = observation.confirming
-    return {
-        "running": observation.running,
-        "pending": observation.pending,
-        "held": observation.held,
-        "results": observation.results,
-        "refusals": observation.refusals,
-        "steps": observation.steps,
-        "confirming": None if confirming is None else confirming.question,
-    }
-
-
-@dataclass(frozen=True)
-class _Confirm:
-    question_id: str
-    request: ConfirmRequest
-
-
 class _Stopped(Exception):
     pass
 
@@ -109,6 +84,7 @@ class Task:
         record: TaskRecord,
         *,
         max_calls: int,
+        lookahead_steps: int,
         pointer_notices: PointerNotices,
         restore_focus: Callable[[], None] | None = None,
     ) -> None:
@@ -118,21 +94,23 @@ class Task:
         self._restore_focus = restore_focus
         self._observe_wait_s = timings.observe_wait_ms / MS_PER_S
         self._max_calls = max_calls
+        self._lookahead_steps = lookahead_steps
+        self._looked_ahead: str | None = None
         self._unheard = False
-        self._confirm: _Confirm | None = None
-        self._verdicts: list[tuple[Verdict, _Confirm]] = []
-        self._readings: dict[asyncio.Task[VerdictReading], tuple[_Message, _Confirm]] = {}
+        self._confirm: Confirm | None = None
+        self._verdicts: list[tuple[Verdict, Confirm]] = []
+        self._readings: dict[asyncio.Task[VerdictReading], tuple[Message, Confirm]] = {}
         self._picked: list[tuple[str, Verdict]] = []
         self._model = model
         self._conversation = conversation
         self._lock = threading.Lock()
         self._desktop_lock = threading.Lock()
         self._stopped = threading.Event()
-        self._inbox: list[_Message] = []
+        self._inbox: list[Message] = []
         self._counter = 0
         self._output: asyncio.Queue[CallOutput] = asyncio.Queue()
         self._calls: dict[int, Call] = {}
-        self._accepted: list[_Message] = []
+        self._accepted: list[Message] = []
         self._instructions: list[Instruction] = []
         self._plan = Plan()
         self._origins: dict[str, dict] = {}
@@ -159,13 +137,19 @@ class Task:
         self._release_reported = False
         self._question: str | None = None
         self._carried: list[str] = []
-        self._compression: asyncio.Task[None] | None = None
+        self._compression = Compression(
+            conversation,
+            model,
+            self._lock,
+            lambda: self._stopped.is_set() or self._intake_closed,
+            lambda text: self._emit(TaskEvent("notice", text)),
+        )
 
     def send(self, instruction: Instruction, question_id: str | None) -> bool:
         with self._lock:
             if self._stopped.is_set() or self._intake_closed:
                 return False
-            self._inbox.append(_Message(instruction, question_id))
+            self._inbox.append(Message(instruction, question_id))
             self._wake(self._inbox_signal)
             return True
 
@@ -211,7 +195,7 @@ class Task:
             self._close_intake()
             driver.cancel()
             release = self._request_release(stop_batch=True)
-            await self._cancel_compression()
+            await self._compression.cancel()
             release_failure = await asyncio.to_thread(release.exception)
             if release_failure is not None and failure is not None and not self._release_reported:
                 failure.add_note(
@@ -369,8 +353,17 @@ class Task:
             conflicts, self._conflicts = self._plan.unresolved(self._conflicts), []
         if conflicts or self._unheard:
             await self._launch(observation, conflicts or None)
-        elif self._question is None and self._needs_check(observation):
-            await self._launch(observation)
+        elif self._question is None:
+            await self._check(observation)
+
+    async def _check(self, observation: Observation) -> None:
+        tail = ()
+        if not any(call.taken for call in self._calls.values()):
+            tail = stream.lookahead_tail(observation, self._lookahead_steps, self._looked_ahead)
+        for check in progress_checks(self._calls.values()) if tail else ():
+            self._supersede(check)
+        if tail or self._needs_check(observation):
+            await self._launch(observation, lookahead=tail)
 
     def _make_room_for_speech(self) -> None:
         if self._unheard and self._slots_full():
@@ -399,24 +392,28 @@ class Task:
         return True
 
     async def _launch(
-        self, observation: Observation, conflicts: list[Conflict] | None = None
+        self,
+        observation: Observation,
+        conflicts: list[Conflict] | None = None,
+        lookahead: tuple[str, ...] = (),
     ) -> None:
-        screen = await self._call(self._read_screen, observation)
+        screen, jpeg = await self._call(self._read_screen, observation)
         self._counter += 1
         seq = len(self._instructions)
         for_speech, self._unheard = self._unheard, False
         carried = [line for line in self._carried if line not in report_lines(observation)]
-        state = "\n".join(
-            [screen.state, *carried, f"Through instruction {seq}", self._plan.describe()]
-        )
+        state = "\n".join([screen, *carried, f"Through instruction {seq}", self._plan.describe()])
         if self._question is not None:
             state += f"\n{QUESTION_PAUSE_NOTE}"
+        if lookahead:
+            state += f"\n{stream.lookahead_note(lookahead)}"
+            self._looked_ahead = lookahead[-1]
         if conflicts:
             state += (
                 "\nReconcile these unexecuted proposals against the current screen:\n"
                 + "\n".join(c.describe() for c in conflicts)
             )
-        messages = self._conversation.messages(state, screen.jpeg)
+        messages = self._conversation.messages(state, jpeg)
         call = Call(
             self._counter,
             seq,
@@ -428,6 +425,7 @@ class Task:
             self._owes_turn,
             conflicts,
             for_speech,
+            lookahead,
         )
         self._owes_turn = False
         self._reported = call.feedback
@@ -445,8 +443,8 @@ class Task:
         async def receive(text: str) -> None:
             if call.declined or call.failure:
                 return
-            prefix = streamed_submit(text)
-            if prefix is None or len(prefix.actions) <= len(call.taken):
+            prefix = streamed_reply(text)
+            if prefix is None or len(proposed_actions(prefix)) <= len(call.taken):
                 return
             event = CallOutput(call, prefix)
             self._output.put_nowait(event)
@@ -455,7 +453,7 @@ class Task:
 
         call_fields.set(call.fields)
         purpose = Purpose.RECONCILE if call.conflicts else Purpose.TURN
-        handler = None if call.checking or call.observation.held else receive
+        handler = None if call.observation.held else receive
         try:
             return await self._model.complete(call.messages, purpose, handler)
         finally:
@@ -474,6 +472,7 @@ class Task:
 
     async def _complete(self, call: Call, observation: Observation) -> None:
         del self._calls[call.id]
+        self._refresh = True
         if call.superseded:
             return
         assert call.future is not None
@@ -626,41 +625,18 @@ class Task:
             if self._stopped.is_set():
                 raise _Stopped
             self._conversation.add_reply(model_reply, state)
-        self._start_compression()
-
-    async def _cancel_compression(self) -> None:
-        if self._compression is not None:
-            self._compression.cancel()
-            await asyncio.gather(self._compression, return_exceptions=True)
-
-    def _start_compression(self) -> None:
-        prefix = self._conversation.pending_summary
-        if prefix and self._compression is None:
-            self._compression = asyncio.create_task(self._compress(prefix))
-
-    async def _compress(self, prefix: tuple[Turn, ...]) -> None:
-        try:
-            history = [{"role": turn.role, "content": turn.text} for turn in prefix]
-            summary = await self._model.summarize(history)
-            with self._lock:
-                if self._stopped.is_set() or self._intake_closed:
-                    return
-                self._conversation.compress(prefix, summary)
-        except ModelError as error:
-            self._emit(TaskEvent("notice", f"History compression failed: {error}"))
-        finally:
-            self._compression = None
+        self._compression.start()
 
     def _send_streamed(
         self,
         actions: list[DesktopAction],
         observation: Observation,
-        first: bool,  # noqa: FBT001
+        new_batch: bool,  # noqa: FBT001
     ) -> None:
         with self._desktop_lock:
             if self._stopped.is_set():
                 raise _Stopped
-            if first:
+            if new_batch:
                 self._desktop.submit_actions(actions, observation)
             else:
                 self._desktop.append_actions(actions, observation)
@@ -693,19 +669,28 @@ class Task:
         self._question = uuid.uuid4().hex
         self._emit(TaskEvent("question", reply.text, self._question, tuple(reply.choices)))
 
-    def _may_stream(self, call: Call, current: Observation) -> bool:
+    def _may_stream(self, call: Call, current: Observation, reply: Submit | Edit) -> bool:
         if call.failure or call.base.revision != self._plan.revision:
             return False
         if call.taken:
             return True
-        return not (current.running or current.held or any(c.taken for c in self._calls.values()))
+        if current.held or any(c.taken for c in self._calls.values()):
+            return False
+        if isinstance(reply, Edit):
+            return current.running or self._may_follow_ended_batch(call)
+        return not current.running
 
-    async def _stream_actions(self, call: Call, reply: Submit, current: Observation) -> None:
-        if not self._may_stream(call, current):
+    async def _stream_actions(self, call: Call, reply: Submit | Edit, current: Observation) -> None:
+        if not self._may_stream(call, current, reply):
             call.declined = True
             return
         try:
             self._plan.validate(reply, call.base, call.seq)
+        except ReplyError as exc:
+            call.declined = not call.taken
+            call.failure = str(exc) if call.taken else None
+            return
+        try:
             self._first_action(call, reply)
             await self._forward(call, reply)
         except StaleFrame:
@@ -713,22 +698,13 @@ class Task:
         except (ActionRefused, ReplyError) as exc:
             call.failure = str(exc)
 
-    async def _forward(self, call: Call, reply: Submit) -> None:
-        taken = len(call.taken)
-        if taken and reply.plan != list(call.base.items.values()):
-            raise ActionRefused("The plan changed after streaming began.")
-        if list(call.taken.values()) != reply.actions[:taken]:
-            raise ActionRefused(
-                f"The streamed actions already play. Your reply changed them: {', '.join(call.taken)}"
-            )
-        fresh = reply.actions[taken:]
+    async def _forward(self, call: Call, reply: Submit | Edit) -> None:
+        fresh = stream.fresh_actions(call, reply, self._plan.sent)
+        call.declined = stream.stream_stopped(call, reply, fresh)
         if not fresh:
             return
-        used = self._plan.sent.intersection(action_ids(fresh))
-        if used:
-            raise ActionRefused(f"These ids were used before: {', '.join(used)}")
-        await self._call(self._send_streamed, fresh, call.observation, not taken)
-        portion = Edit(kind="edit", set=fresh) if taken else reply
+        portion = stream.streamed_portion(call, reply, fresh)
+        await self._call(self._send_streamed, fresh, call.observation, isinstance(portion, Submit))
         self._commit_plan(call, portion)
         call.base = self._plan.snapshot()
         call.taken.update({action.id: action for action in fresh})
@@ -736,24 +712,44 @@ class Task:
         self._record.event(
             EventKind.ACTIONS_STREAMED, **call.fields, ids=[action.id for action in fresh]
         )
+        if call.lookahead:
+            for stale in ended_batch_checks(self._calls.values()):
+                self._supersede(stale)
+
+    async def _finish_edit(self, call: Call, reply: Edit) -> Edit:
+        rest = stream.edit_rest(call, reply)
+        taken = list(call.taken.values())
+        if not (rest.set_ or rest.remove):
+            if taken and reply.plan is not None and reply.plan != list(self._plan.items.values()):
+                self._commit_plan(call, Continue(kind="continue", plan=reply.plan))
+            return reply
+        stream.require_no_coordinates(call, rest.set_)
+        apply = partial(self._apply_unless_stopped, keep_hold=True)
+        applied = await self._call(apply, rest, call.observation)
+        if taken:
+            self._commit_plan(call, applied)
+        return applied.model_copy(update={"set_": [*taken, *applied.set_]})
 
     async def _execute(
         self, call: Call, reply: Submit | Edit, current: Observation
     ) -> Submit | Edit:
-        if call.taken and isinstance(reply, Submit):
+        stream.require_no_coordinates(call, proposed_actions(reply))
+        if call.taken:
             await self._forward(call, reply)
+            if isinstance(reply, Edit):
+                reply = await self._finish_edit(call, reply)
         else:
             problem = self._plan.step_problem(
                 reply, current.pending, current.held, running=current.running
             )
             if problem:
                 raise ActionRefused(problem)
-            if isinstance(reply, Edit) and not current.running and current.held is None:
-                if not self._may_follow_ended_batch():
-                    raise ActionRefused("The batch ended. Verify the current screen.")
-                await self._call(self._send_streamed, reply.set_, call.observation, False)
+            if isinstance(reply, Edit) and current.held is None:
+                reply = await self._execute_edit(call, reply, current)
             else:
-                reply = await self._call(self._apply_unless_stopped, reply, call.observation)
+                seen = call.observation.held == current.held
+                apply = partial(self._apply_unless_stopped, keep_hold=not seen)
+                reply = await self._call(apply, reply, call.observation)
             self._record.event(
                 EventKind.ACTIONS_APPLIED,
                 **call.fields,
@@ -764,24 +760,30 @@ class Task:
         self._emit(TaskEvent("acting", f"Sent {len(proposed_actions(reply))} steps."))
         return reply
 
-    def _may_follow_ended_batch(self) -> bool:
+    async def _execute_edit(self, call: Call, reply: Edit, current: Observation) -> Edit:
+        if not current.running and not self._may_follow_ended_batch(call):
+            raise ActionRefused("The batch ended. Verify the current screen.")
+        await self._forward(call, reply)
+        return await self._finish_edit(call, reply)
+
+    def _may_follow_ended_batch(self, call: Call) -> bool:
         seen = any(
             not c.observation.running and not c.observation.held for c in self._calls.values()
         )
-        return bool(self._plan.sent) and not seen
+        return bool(self._plan.sent) and (bool(call.lookahead) or not seen)
 
     @staticmethod
-    def _read_screen(observation: Observation) -> _Screen:
-        return _Screen(observation.state, observation.jpeg)
+    def _read_screen(observation: Observation) -> tuple[str, bytes]:
+        return observation.state, observation.jpeg
 
     def _apply_unless_stopped(
-        self, reply: Submit | Edit, observation: Observation
+        self, reply: Submit | Edit, observation: Observation, *, keep_hold: bool = False
     ) -> Submit | Edit:
         with self._desktop_lock:
             if self._stopped.is_set():
                 raise _Stopped
             if isinstance(reply, Edit):
-                return self._desktop.apply_check(reply, observation)
+                return self._desktop.apply_check(reply, observation, keep_hold=keep_hold)
             self._desktop.apply(reply, observation)
             return reply
 
@@ -815,7 +817,7 @@ class Task:
                 continue
             self._accepted.append(message)
 
-    def _route_confirm_answer(self, message: _Message, confirm: _Confirm) -> None:
+    def _route_confirm_answer(self, message: Message, confirm: Confirm) -> None:
         reading = asyncio.create_task(
             self._model.read_verdict(confirm.request.question, message.instruction.text)
         )
@@ -823,7 +825,7 @@ class Task:
         reading.add_done_callback(lambda _: self._inbox_signal.set())
         self._record_route(message, Route.SPOKEN_VERDICT)
 
-    def _record_route(self, message: _Message, route: Route) -> None:
+    def _record_route(self, message: Message, route: Route) -> None:
         self._record.event(
             EventKind.MESSAGE_ROUTED,
             instruction_id=message.instruction.instruction_id,
@@ -832,7 +834,7 @@ class Task:
             route=route,
         )
 
-    def _add_message(self, message: _Message) -> None:
+    def _add_message(self, message: Message) -> None:
         instruction = message.instruction
         if self._question is not None:
             self._record_route(message, Route.ANSWER)
@@ -860,7 +862,7 @@ class Task:
         ):
             return
         self._withdraw_confirm()
-        self._confirm = _Confirm(uuid.uuid4().hex, request)
+        self._confirm = Confirm(uuid.uuid4().hex, request)
         self._emit(
             TaskEvent(
                 "question",
@@ -893,7 +895,7 @@ class Task:
             self._verdicts.append((reading.verdict, confirm))
             if reading.rest:
                 rest_id = f"{message.instruction.instruction_id}{REST_SUFFIX}"
-                self._accepted.append(_Message(Instruction(rest_id, reading.rest, None), None))
+                self._accepted.append(Message(Instruction(rest_id, reading.rest, None), None))
 
     async def _answer_confirm(self) -> None:
         self._read_verdict_answers()

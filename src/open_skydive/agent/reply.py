@@ -18,6 +18,7 @@ ARRAY_OPENS = re.compile(r"\s*:\s*\[")
 NESTING = {"{": 1, "[": 1, "}": -1, "]": -1}
 TOP_LEVEL = 1
 ACTIONS_KEY = '"actions"'
+SET_KEY = '"set"'
 
 
 class ReplyError(ValueError):
@@ -296,9 +297,9 @@ def describe_validation_error(error: ValidationError) -> str:
 ACTION_ADAPTER: TypeAdapter[Any] = TypeAdapter(DesktopAction)
 
 
-def closed_actions(text: str) -> list[Any]:
+def closed_actions(text: str, key: str = ACTIONS_KEY) -> list[Any]:
     actions: list[Any] = []
-    for source in closed_objects(text):
+    for source in closed_objects(text, key):
         try:
             action = ACTION_ADAPTER.validate_python(json.loads(source))
         except (json.JSONDecodeError, ValidationError):
@@ -309,8 +310,8 @@ def closed_actions(text: str) -> list[Any]:
     return actions
 
 
-def closed_objects(text: str) -> list[str]:
-    start = actions_start(text)
+def closed_objects(text: str, key: str) -> list[str]:
+    start = actions_start(text, key)
     if start is None:
         return []
     found: list[str] = []
@@ -323,10 +324,10 @@ def closed_objects(text: str) -> list[str]:
     return found
 
 
-def actions_start(text: str) -> int | None:
+def actions_start(text: str, key: str) -> int | None:
     depth = 0
     for token in TOKENS.finditer(text):
-        if token.group() == ACTIONS_KEY and depth == TOP_LEVEL:
+        if token.group() == key and depth == TOP_LEVEL:
             opened = ARRAY_OPENS.match(text, token.end())
             if opened:
                 return opened.end()
@@ -344,16 +345,25 @@ def array_tokens(text: str, start: int) -> Iterator[tuple[re.Match[str], int]]:
         depth += max(NESTING.get(token.group(), 0), 0)
 
 
-def streamed_submit(text: str) -> Submit | None:
-    start = actions_start(text)
-    if start is None:
-        return None
-    objects = closed_objects(text)
+def streamed_reply(text: str) -> Submit | Edit | None:
+    key = ACTIONS_KEY if actions_start(text, ACTIONS_KEY) is not None else SET_KEY
+    objects = closed_objects(text, key)
     if not objects:
         return None
-    end = text.index(objects[-1], start) + len(objects[-1])
+    end = text.index(objects[-1], actions_start(text, key)) + len(objects[-1])
     try:
         reply = parse_reply(text[:end] + "]}")
     except ReplyError:
         return None
-    return reply if isinstance(reply, Submit) and reply.plan else None
+    if isinstance(reply, Submit) and not reply.plan:
+        return None
+    return reply if isinstance(reply, Submit | Edit) else None
+
+
+def leading_additions(reply: Edit, used: set[str]) -> list[DesktopAction]:
+    additions: list[DesktopAction] = []
+    for action in reply.set_:
+        if action.id in used:
+            break
+        additions.append(action)
+    return additions

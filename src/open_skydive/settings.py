@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     keep_turns: PositiveInt = 4
     model_retries: NonNegativeInt = 2
     max_model_calls: PositiveInt = 2
+    lookahead_steps: PositiveInt = 1
     openai_model: str
     openai_model_params: dict[str, Any] = {}
     dexter_server_url: str | None = None

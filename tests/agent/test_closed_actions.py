@@ -1,6 +1,12 @@
 import json
 
-from open_skydive.agent.reply import closed_actions, parse_reply
+from open_skydive.agent.reply import (
+    Edit,
+    closed_actions,
+    leading_additions,
+    parse_reply,
+    streamed_reply,
+)
 
 REPLY = {
     "plan": [
@@ -97,3 +103,36 @@ def test_a_fenced_reply_streams_too():
     text = "```json\n" + json.dumps(REPLY)
 
     assert ids(text) == ["a1", "a2", "a3"]
+
+
+EDIT = {
+    "kind": "edit",
+    "plan": REPLY["plan"],
+    "set": [REPLY["actions"][1], {**REPLY["actions"][0], "instruction": "Click the menu"}],
+    "remove": ["a3"],
+}
+
+
+def test_an_unfinished_edit_streams_each_closed_action_of_its_set():
+    text = json.dumps(EDIT)
+    first_closes = text.index('text"}') + len('text"}')
+
+    assert streamed_reply(text[: first_closes - 1]) is None
+    streamed = streamed_reply(text[:first_closes])
+    assert isinstance(streamed, Edit)
+    assert [action.id for action in streamed.set_] == ["a2"]
+    assert [action.id for action in streamed_reply(text).set_] == ["a2", "a1"]
+
+
+def test_a_submit_streams_only_once_its_plan_is_written():
+    late_plan = {"kind": "submit", "actions": REPLY["actions"][:1], "plan": REPLY["plan"]}
+
+    assert streamed_reply(json.dumps(late_plan)[:-80]) is None
+
+
+def test_the_additions_of_an_edit_end_at_the_first_used_id():
+    edit = parse_reply(json.dumps(EDIT))
+
+    assert [action.id for action in leading_additions(edit, {"a1"})] == ["a2"]
+    assert [action.id for action in leading_additions(edit, {"a2"})] == []
+    assert [action.id for action in leading_additions(edit, set())] == ["a2", "a1"]

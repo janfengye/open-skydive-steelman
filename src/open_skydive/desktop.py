@@ -22,6 +22,7 @@ from dexter_client import (
     Adapter,
     Batch,
     BatchEnded,
+    BatchHeld,
     BatchStatus,
     CaptureRestarted,
     Change,
@@ -75,6 +76,7 @@ WAIT_POLL_S = 0.1
 SCREEN_NOISE = 24
 SCREEN_CHANGE_SHARE = 0.01
 BATCH_ENDED_DURING_CHECK = "The batch ended during the check. Verify the current screen."
+HELD_DURING_REPLY = "The batch is held at {}. Nothing after it was added. Check the current screen."
 TYPING_HOLD = "the user typing"
 QUESTION_HOLD = "an answer to the question"
 APPROVED = "approved"
@@ -399,6 +401,7 @@ class Observation:
     confirming: ConfirmRequest | None = None
     steps: tuple[BatchStep, ...] = ()
     windows: tuple[WindowInfo, ...] = ()
+    batch_size: int = 0
 
     @property
     def pointer_ready(self) -> bool:
@@ -743,6 +746,7 @@ class Desktop:
             confirming=self.confirm_request(session, report),
             steps=self.steps_of(report, held),
             windows=session.windows(),
+            batch_size=0 if self.batch is None else len(self.batch.ids),
         )
         if observation.results or observation.refusals or not observation.running:
             observation.capture()
@@ -819,14 +823,16 @@ class Desktop:
                 return f"{what}: failed: {result.error}{held}"
         raise ValueError(f"unknown step status {result.status!r}")
 
-    def apply_check(self, reply: Edit, observation: Observation) -> Edit:
+    def apply_check(
+        self, reply: Edit, observation: Observation, *, keep_hold: bool = False
+    ) -> Edit:
         with refusing_bad_actions():
             actions = self.convert(self.require_open(), reply.set_, observation)
             change = Change(tuple(actions), tuple(reply.remove))
             with self.guard:
                 if self.batch is None:
                     raise ActionRefused("The batch ended. Verify the current screen.")
-                return self.edit_batch(self.batch, change, reply)
+                return self.edit_batch(self.batch, change, reply, keep_hold=keep_hold)
 
     def apply(self, reply: Submit | Edit, observation: Observation) -> None:
         logger.info("desktop apply %s", reply.kind)
@@ -855,7 +861,9 @@ class Desktop:
                 if batch is None:
                     raise ActionRefused("The batch ended. Verify the current screen.")
                 try:
-                    result = batch.edit(Change(tuple(actions), ()))
+                    result = batch.edit(Change(tuple(actions), ()), keep_hold=True)
+                except BatchHeld as error:
+                    raise ActionRefused(HELD_DURING_REPLY.format(error.step_id)) from error
                 except BatchEnded as error:
                     if batch.progress().status is not BatchStatus.COMPLETE:
                         raise ActionRefused(BATCH_ENDED_DURING_CHECK) from error
@@ -869,9 +877,11 @@ class Desktop:
             self.batch = batch
             self.batches.append(batch)
 
-    def edit_batch(self, batch: Batch, change: Change, reply: Edit) -> Edit:
+    def edit_batch(self, batch: Batch, change: Change, reply: Edit, *, keep_hold: bool) -> Edit:
         try:
-            result = batch.edit(change)
+            result = batch.edit(change, keep_hold=keep_hold)
+        except BatchHeld as error:
+            raise ActionRefused(HELD_DURING_REPLY.format(error.step_id)) from error
         except BatchEnded as error:
             raise ActionRefused(BATCH_ENDED_DURING_CHECK) from error
         return self.accept_edit(result, reply)

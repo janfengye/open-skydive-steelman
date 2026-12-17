@@ -79,6 +79,7 @@ Set `DEXTER_SERVER_URL` to `ws://127.0.0.1:8765/ws` to use this server. The MLX 
 - `WAIT_STILL_S` ends a planner's wait early once the screen has changed and then stayed still for one second by default. If the screen never changes, the wait runs its full time.
 - `MODEL_RETRIES` is how many times a failed model request is sent again.
 - `MAX_MODEL_CALLS` is how many model requests can run at once. The default is 2.
+- `LOOKAHEAD_STEPS` is how many actions are left in a batch when the agent starts to plan the next steps. The default is 1. A batch of only that many actions gets no early planning.
 - `SPEECH_BACKEND` picks the speech recognizer: `parakeet`, `gigaam` or `whisper`. The default is `parakeet`. See [Speech backends](#speech-backends).
 - `SPEECH_MODEL` is the checkpoint for that backend. The default, `mlx-community/parakeet-tdt-0.6b-v2`, hears English.
 - `LISTEN_SHORTCUT` is the key that turns listening on and off. The default is `alt_r`, the right Option key.

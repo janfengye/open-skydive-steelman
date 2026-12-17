@@ -1613,6 +1613,7 @@ class StubObservation:
     steps: tuple = ()
     pointer_problem: object = None
     pointer_ready: bool = False
+    batch_size: int = 0
 
     @property
     def key(self):
@@ -1817,6 +1818,7 @@ def build_stack(qtbot, monkeypatch, tmp_path):
                 settings.timings,
                 record,
                 max_calls=settings.max_model_calls,
+                lookahead_steps=settings.lookahead_steps,
                 pointer_notices=app.pointer_notices,
                 restore_focus=app.restore_focus_from_task,
             )

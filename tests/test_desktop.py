@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import dexter_client.session as session_module
 import pytest
-from PIL import Image
 from dexter_client import (
     ActiveStep,
     Ended,
@@ -23,7 +22,6 @@ from dexter_client import (
     Report,
     ServerAddress,
     SessionBusy,
-    SessionEnded,
     StaleFrame,
     Step,
     StepEnded,
@@ -33,6 +31,7 @@ from dexter_client import (
     UserTookControl,
 )
 from dexter_client.frame import shown_size
+from PIL import Image
 from vla_client.screen import MouseCommand, ScreenPoint, WindowInfo
 from vla_client.session import EndRule, LinkLoss, Phase, PointerHow, SessionState
 from vla_protocol import Rect
@@ -425,6 +424,37 @@ def test_a_stream_tail_plays_as_a_new_batch_after_the_streamed_steps_finished(ri
         BatchStep("a", 'Type "AB"', "done"),
         BatchStep("b", 'Type "CD"', "done"),
     )
+
+
+def test_appended_steps_are_refused_while_the_batch_is_held(rig):
+    rig.thin.ends_with = PointerHow.IMPOSSIBLE
+    submit(rig, pointer("a", "Click the title field"), typing("b", "Draft"))
+    held = rig.settle().last
+
+    with pytest.raises(ActionRefused, match="held at a"):
+        rig.desktop.append_actions([typing("c", "CD")], held)
+
+    assert rig.typed() == []
+    assert rig.settle().last.held == "a"
+
+
+def test_an_edit_that_keeps_the_hold_is_refused_on_a_held_batch(rig):
+    rig.thin.ends_with = PointerHow.IMPOSSIBLE
+    submit(rig, pointer("a", "Click the title field"), typing("b", "Draft"))
+    held = rig.settle().last
+
+    with pytest.raises(ActionRefused, match="held at a"):
+        rig.desktop.apply_check(edit([], ["b"]), held, keep_hold=True)
+
+    assert rig.settle().last.pending == ("b",)
+
+
+def test_the_batch_size_counts_every_step_placed_in_the_batch(rig):
+    rig.thin.block_play = True
+    observation = submit(rig, pointer("a", "Click the title field"), typing("b", "AB"))
+    rig.desktop.append_actions([typing("c", "CD")], observation)
+
+    assert rig.desktop.observe(WAIT_S).batch_size == 3
 
 
 def test_a_stream_tail_is_refused_after_the_batch_was_stopped(rig):
@@ -904,6 +934,7 @@ class Confirming:
             TIMINGS,
             record,
             max_calls=2,
+            lookahead_steps=1,
             pointer_notices=PointerNotices(),
             restore_focus=lambda: self.focus_calls.append(rig.typed()),
         )

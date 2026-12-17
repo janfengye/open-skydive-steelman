@@ -816,6 +816,7 @@ def main() -> None:
             settings.timings,
             record,
             max_calls=settings.max_model_calls,
+            lookahead_steps=settings.lookahead_steps,
             pointer_notices=app.pointer_notices,
             restore_focus=lambda: app.restore_focus_from_task(),
         )
