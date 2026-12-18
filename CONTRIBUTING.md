@@ -3,10 +3,9 @@
 ## Workflow
 
 - Branching: `main` is stable
-- Work branches off `dev`, merges back to `dev`. Default PR base is `dev`.
-- Open PRs as drafts. CI runs only on non-draft PRs. Mark ready for review when the PR needs checks.
-- Every push flips the PR back to draft. Undraft explicitly (button, or `gh pr ready <n>`) to run CI on the new commits.
-- Merge into `dev` only what's certain to be reused and stable. Throwaway scripts stay in `tmp/`, uncommitted.
+- Work branches off `main` and merges back to `main`. Default PR base is `main`.
+- CI runs on every PR and every push to `main`. It runs ruff, the import contracts and the tests on a macOS runner.
+- Merge into `main` only what's certain to be reused and stable. Throwaway scripts stay in `tmp/`, uncommitted.
 
 ### Guidelines for agents
 
@@ -19,12 +18,11 @@ If you are a coding agent:
   2. Run the local tests.
   3. Continue once the tests pass or the work reaches a stable state.
   4. Create the PR and prefill the description according to the PR template.
-  5. Mark the PR ready so CI runs. CI runs only on ready PRs, and every push flips the PR back to draft.
-  6. Read the code hound comments and the whole discussion on the PR. Look for core design flaws and fix those, not band-aids.
-  7. Resolve the comments. A change is done only when CI passes all checks.
+  5. Read the CI result and the whole discussion on the PR. Look for core design flaws and fix those, not band-aids.
+  6. Resolve the comments. A change is done only when CI passes all checks.
 - Prefer to work in git worktrees. `cp` the core `.env` into the worktree, override there.
 - After every substantive change to source files, run `uv run pre-commit run --files <touched files>` and fix what it reports before the next change.
-- When the code hound (PR reviewer agent) demonstrates a probe that breaks your changes, turn that probe into a unit test, then fix.
+- When a reviewer demonstrates a probe that breaks your changes, turn that probe into a unit test, then fix.
 
 ## Code guidelines
 

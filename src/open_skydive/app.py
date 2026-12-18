@@ -364,7 +364,7 @@ class App(QObject):
             self.stop()
         finally:
             self._close_side_inputs()
-            unfinished = self._run_unfinished(run)
+            unfinished = self._runs_unfinished(run)
         if unfinished:
             self._notify_stuck_task()
             return 1
@@ -379,8 +379,9 @@ class App(QObject):
         self._caption.close()
         self._tray.close()
 
-    def _run_unfinished(self, run: Run | None) -> bool:
-        pending = [] if run is None or run.future is None else [run.future]
+    def _runs_unfinished(self, run: Run | None) -> bool:
+        ending = {run, *self._stopping} - {None}
+        pending = [ended.future for ended in ending if ended.future is not None]
         _, not_done = wait(pending, timeout=SHUTDOWN_WAIT_S)
         return bool(not_done)
 
@@ -511,6 +512,8 @@ class App(QObject):
 
     @Slot(object, object)
     def _show_event(self, run: Run, event: TaskEvent) -> None:
+        if self._closed:
+            return
         self._touch_session()
         if run.released:
             return
@@ -569,14 +572,17 @@ class App(QObject):
     @Slot(object, object)
     def _finish_run(self, run: Run, future: Future) -> None:
         error = future.exception()
-        self._touch_session()
         run.record.event(EventKind.TASK_END, error=None if error is None else repr(error))
         if error is not None:
             logger.error("task ended with an exception", exc_info=error)
-            self._panel.notify(f"The task failed: {error}")
-            run.state = WorkState.ERROR
         else:
             logger.info("task ended")
+        if self._closed:
+            return
+        self._touch_session()
+        if error is not None:
+            self._panel.notify(f"The task failed: {error}")
+            run.state = WorkState.ERROR
         if run in self._stopping:
             self._stopping.discard(run)
             self._show_work()
@@ -810,6 +816,7 @@ def main() -> None:
                 settings.dexter_pointer_retries,
                 settings.dexter_idle_replays,
                 settings.wait_still_s,
+                trace_dir=record.pointer_dir,
             ),
             model,
             app.conversation,

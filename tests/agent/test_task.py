@@ -29,6 +29,8 @@ from open_skydive.desktop import (
 from open_skydive.settings import Timings
 
 OBSERVE_WAIT_MS = 1
+CONDITION_WAIT_S = 10.0
+CONDITION_POLL_S = 0.005
 TIMINGS = Timings(
     snapshot_interval_ms=300,
     pause_snapshot_ms=90,
@@ -411,11 +413,11 @@ class Harness:
         self.consumer = asyncio.create_task(consume())
 
     async def until(self, condition, what):
-        for _ in range(400):
-            if condition():
-                return
-            await asyncio.sleep(0.005)
-        raise AssertionError(f"timed out waiting for {what}")
+        deadline = time.monotonic() + CONDITION_WAIT_S
+        while not condition():
+            if time.monotonic() > deadline:
+                raise AssertionError(f"timed out waiting for {what}")
+            await asyncio.sleep(CONDITION_POLL_S)
 
     async def model_called(self, count):
         await self.until(lambda: len(self.model.requests) >= count, f"model request {count}")
@@ -425,7 +427,7 @@ class Harness:
         return next(e for e in self.events if e.kind == kind)
 
     async def finished(self):
-        await asyncio.wait_for(self.consumer, timeout=2)
+        await asyncio.wait_for(self.consumer, timeout=CONDITION_WAIT_S)
 
     async def reply(self, request, name):
         await self.model_called(request)
@@ -442,7 +444,7 @@ def scenario(function, **harness_options):
                 await function(harness)
             finally:
                 harness.task.stop()
-                await asyncio.wait_for(harness.consumer, timeout=2)
+                await asyncio.wait_for(harness.consumer, timeout=CONDITION_WAIT_S)
 
         asyncio.run(body())
 
@@ -1046,8 +1048,9 @@ async def test_a_say_followed_by_a_submit_keeps_the_task_going(h):
     h.task.send(instruction("Write a title"), None)
     await h.reply(1, "say")
     await h.reply(2, "submit_ab")
-    await h.until(lambda: h.desktop.applied(), "apply")
+    await h.event("acting")
 
+    assert h.desktop.applied()
     assert [e.text for e in h.events if e.kind == "acting"] == ["Sent 2 steps."]
     assert len(h.model.requests) == 2
     assert h.phases == ["thinking"]
@@ -1073,6 +1076,7 @@ async def test_a_continue_while_the_batch_runs_shows_acting_once(h):
     h.desktop.show(running=True, pending=("x",))
     h.task.send(instruction("Write a title"), None)
     await h.reply(1, "continue")
+    await h.event("acting")
     await asyncio.sleep(0.05)
 
     assert h.phases == ["thinking"]
@@ -1141,7 +1145,7 @@ def test_a_release_failure_is_attached_to_an_error_that_ends_the_task(task_recor
         h.start()
         h.task.send(instruction("Write a title"), None)
         with pytest.raises(RuntimeError, match="session gone") as raised:
-            await asyncio.wait_for(h.consumer, timeout=2)
+            await asyncio.wait_for(h.consumer, timeout=CONDITION_WAIT_S)
         return raised.value
 
     error = asyncio.run(body())
@@ -1171,7 +1175,7 @@ def test_the_agent_repairs_a_held_batch_over_the_real_desktop_and_player(
     monkeypatch.setattr(session_module, "make_thin_session", factory)
 
     async def body():
-        desktop = Desktop(adapter, ADDRESS, 3.0, 1.0, 4, 3, 1.0)
+        desktop = Desktop(adapter, ADDRESS, 3.0, 1.0, 4, 3, 1.0, trace_dir=None)
         conversation = Conversation(load_prompt(), reply_schema())
         h = Harness(task_record, desktop=desktop, conversation=conversation)
         h.start()
@@ -2247,7 +2251,7 @@ def test_recorded_speech_reaches_the_player_before_the_last_correction(monkeypat
     async def body():
         h = Harness(
             task_record,
-            desktop=Desktop(adapter, ADDRESS, 3.0, 1.0, 4, 3, 1.0),
+            desktop=Desktop(adapter, ADDRESS, 3.0, 1.0, 4, 3, 1.0, trace_dir=None),
             real=True,
         )
         h.start()

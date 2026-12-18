@@ -14,14 +14,22 @@ import dexter_client.session as session_module
 import pytest
 from dexter_client import (
     ActiveStep,
+    BatchStatus,
     Ended,
+    EndRule,
+    LinkLoss,
     Permission,
     PermissionMissing,
+    Phase,
+    PointerHow,
+    Rect,
     Refusal,
     RefusalReason,
     Report,
+    ScreenPoint,
     ServerAddress,
     SessionBusy,
+    SessionState,
     StaleFrame,
     Step,
     StepEnded,
@@ -29,15 +37,13 @@ from dexter_client import (
     StepStatus,
     Type,
     UserTookControl,
+    WheelTurn,
+    WindowInfo,
+    shown_size,
 )
-from dexter_client.frame import shown_size
 from PIL import Image
-from vla_client.screen import MouseCommand, ScreenPoint, WindowInfo
-from vla_client.session import EndRule, LinkLoss, Phase, PointerHow, SessionState
-from vla_protocol import Rect
 
 from open_skydive import desktop as desktop_module
-from open_skydive import pointer as pointer_module
 from open_skydive.agent.conversation import Conversation, Instruction
 from open_skydive.agent.event import PointerNotices
 from open_skydive.agent.model import ModelReply, Verdict, VerdictReading
@@ -145,7 +151,7 @@ class Rig:
         self.factory.configure = fakes.fake_thin.FakeThin.ready
         monkeypatch.setattr(session_module, "make_thin_session", self.factory)
         self.screen = self.adapter.fake_desktop
-        self.desktop = Desktop(self.adapter, ADDRESS, 3.0, 1.0, 4, 3, 1.0)
+        self.desktop = Desktop(self.adapter, ADDRESS, 3.0, 1.0, 4, 3, 1.0, trace_dir=None)
 
     @property
     def thin(self):
@@ -244,40 +250,20 @@ def submit(rig: Rig, *actions) -> object:
 
 
 @pytest.mark.parametrize(
-    ("how", "attempts"),
-    [
-        (PointerHow.TIMED_OUT, 5),
-        (PointerHow.COMPLETE, 4),
-        (PointerHow.IMPOSSIBLE, 1),
-        (PointerHow.RELEASED, 1),
-    ],
+    ("how", "presses"),
+    [(PointerHow.TIMED_OUT, ()), (PointerHow.COMPLETE, ()), (PointerHow.IMPOSSIBLE, ())],
 )
-def test_pointer_without_input_holds_the_queue_after_retries(rig, how, attempts):
-    rig.thin.commands = []
+def test_pointer_without_input_holds_the_queue(rig, how, presses):
+    rig.thin.end_presses = presses
     rig.thin.ends_with = how
     submit(rig, pointer("a", "Click the title field"), typing("b", "Draft"))
     news = rig.settle()
-    assert rig.thin.end_rules == [EndRule.STATUS] * attempts
+    assert rig.thin.end_rules == [EndRule.STATUS]
+    assert rig.thin.tries_rules == [(1.0, 4, 3)]
     assert news.last.held == "a"
     assert news.last.pending == ("b",)
     assert rig.typed() == []
-
-
-def test_pointer_retries_have_separate_limits_and_type_once(rig, monkeypatch):
-    commands = rig.thin.commands
-    outcomes = iter([PointerHow.TIMED_OUT] * 4 + [PointerHow.COMPLETE] * 4)
-    play = rig.thin.play_pointer
-
-    def attempt(*args):
-        rig.thin.ends_with = next(outcomes)
-        rig.thin.commands = commands if len(rig.thin.end_rules) == 7 else []
-        return play(*args)
-
-    monkeypatch.setattr(rig.thin, "play_pointer", attempt)
-    submit(rig, pointer("a", "Click the title field"), typing("b", "Draft"))
-    assert rig.settle().last.held is None
-    assert len(rig.thin.end_rules) == 8
-    assert rig.typed() == list("Draft")
+    assert any("no press and no scroll" in line for line in news.results)
 
 
 def test_a_completed_pointer_lets_the_typing_after_it_run_once(rig):
@@ -307,16 +293,6 @@ def test_a_pointer_that_fails_holds_the_typing_after_it(rig, how):
     assert rig.thin.end_rules == [EndRule.STATUS]
     assert any(how.value in line and line.startswith("a pointer") for line in news.results)
     assert "held at a" in news.last.state
-
-
-def test_a_released_pointer_is_not_a_completed_pointer(rig):
-    rig.thin.ends_with = PointerHow.RELEASED
-
-    submit(rig, pointer("a", "Click the title field"), typing("b", "Draft"))
-    news = rig.settle()
-
-    assert rig.typed() == []
-    assert news.last.held == "a"
 
 
 def test_the_pointer_failure_carries_the_pointer_end(rig):
@@ -708,12 +684,12 @@ def test_a_refused_action_message_tells_the_model_nothing_ran(rig):
 
 
 def crafted_report(rig, *, events=(), active=None, pending=(), held=None):
-    return Report(rig.desktop.session.state(), tuple(events), active, tuple(pending), held)
+    return Report(rig.desktop.session.state(), tuple(events), active, tuple(pending), held, ())
 
 
 def finished_last_step(rig):
     step = Step("a", Type("AB"))
-    return StepEnded(StepResult(step, StepStatus.DONE, None, None), held=False)
+    return StepEnded(StepResult(step, StepStatus.DONE, None, None, 0), held=False)
 
 
 def test_running_and_the_last_step_result_come_from_the_same_report(rig, monkeypatch):
@@ -740,7 +716,7 @@ def test_a_report_with_queued_steps_or_an_active_step_is_running_and_a_held_one_
     submit(rig, typing("a", "AB"))
     rig.settle()
     step = Step("a", Type("AB"))
-    held = StepResult(step, StepStatus.FAILED, None, RuntimeError("x"))
+    held = StepResult(step, StepStatus.FAILED, None, RuntimeError("x"), 1)
     queued = crafted_report(rig, pending=["a"])
     holding = crafted_report(rig, pending=["a", "b"], held=held)
 
@@ -809,7 +785,7 @@ def test_the_observation_lists_the_playing_step_first_then_the_queue(rig, monkey
 
 def test_a_held_step_is_not_listed_and_nothing_plays(rig, monkeypatch):
     submit(rig, typing("a", "AB"), typing("b", "CD"))
-    held = StepResult(Step("a", Type("AB")), StepStatus.FAILED, None, RuntimeError("x"))
+    held = StepResult(Step("a", Type("AB")), StepStatus.FAILED, None, RuntimeError("x"), 1)
     report = crafted_report(rig, pending=["a", "b"], held=held)
     monkeypatch.setattr(rig.desktop.session, "report", lambda wait_s: report)
 
@@ -1140,7 +1116,7 @@ def test_a_held_press_key_step_waits_for_release(rig):
     assert len(rig.screen.events) > length
 
 
-def test_stop_ends_a_held_key_step_and_nothing_is_typed(rig):
+def test_stop_drops_a_step_paused_for_typing_and_nothing_is_typed(rig):
     rig.desktop.hold_keyboard()
     submit(rig, typing("a", "Hi"))
     assert rig.desktop.observe(WAIT_S).running
@@ -1148,8 +1124,32 @@ def test_stop_ends_a_held_key_step_and_nothing_is_typed(rig):
     rig.desktop.stop_batch()
     news = rig.settle()
 
-    assert any(line.startswith("a type") and "stopped" in line for line in news.results)
+    assert rig.desktop.batch.progress().status is BatchStatus.STOPPED
+    assert not any(line.startswith("a type") for line in news.results)
     assert rig.typed() == []
+
+
+def test_a_typing_pause_holds_steps_until_the_keyboard_is_released(rig):
+    rig.desktop.hold_keyboard()
+    submit(rig, typing("a", "Hi"))
+    assert rig.desktop.observe(WAIT_S).running
+    assert rig.desktop.session.report(0).paused_for == ("the user typing",)
+    assert rig.typed() == []
+    rig.desktop.release_keyboard()
+    rig.settle()
+    assert rig.typed() == list("Hi")
+
+
+def test_a_pause_set_before_the_desktop_opens_reaches_the_session(monkeypatch):
+    made = Rig(load_fakes(monkeypatch), monkeypatch)
+    made.desktop.hold_for_question()
+    made.desktop.open()
+    try:
+        assert made.desktop.session.report(0).paused_for == ("an answer to the question",)
+        made.desktop.release_for_answer()
+        assert made.desktop.session.report(0).paused_for == ()
+    finally:
+        made.desktop.close()
 
 
 def test_the_confirm_action_blocks_only_its_own_step_and_waits_for_stop(rig):
@@ -1293,7 +1293,7 @@ def test_actions_on_a_looked_frame_are_not_stale_while_the_display_is_the_same(r
 
 def ended_event(step_id="a", text="AB"):
     step = Step(step_id, Type(text))
-    return StepEnded(StepResult(step, StepStatus.DONE, None, None), held=False)
+    return StepEnded(StepResult(step, StepStatus.DONE, None, None, 0), held=False)
 
 
 def refusal_event(step_id="z"):
@@ -1539,7 +1539,7 @@ def test_the_key_changes_when_the_queue_changes(playing, monkeypatch):
 def test_the_key_changes_when_the_batch_is_held(playing, monkeypatch):
     first = observe_playing(playing, monkeypatch, playing_report(playing, 0.5))
     step = Step("a", Type("AB"))
-    failed = StepResult(step, StepStatus.FAILED, None, RuntimeError("x"))
+    failed = StepResult(step, StepStatus.FAILED, None, RuntimeError("x"), 1)
     held = crafted_report(playing, pending=["a", "b"], held=failed)
 
     assert observe_playing(playing, monkeypatch, held).key != first.key
@@ -1599,14 +1599,13 @@ def test_a_check_cannot_start_new_work_after_the_batch_ends(rig):
     assert rig.typed() == list("AB")
 
 
-def test_pointer_window_and_area_record_real_input(rig):
+def test_pointer_window_and_area_report_the_input_in_frame_pixels(rig):
     rig.screen.windows = (WindowInfo(7, "Editor", "Draft", Rect(50, 40, 500, 300)),)
     rig.thin.ends_with = PointerHow.COMPLETE
-    rig.thin.commands += [
-        MouseCommand(ScreenPoint(121, 81), True, False, 0),
-        MouseCommand(ScreenPoint(121, 81), False, False, -3),
-        MouseCommand(ScreenPoint(121, 81), False, False, -2),
-    ]
+    rig.thin.end_scrolls = (
+        WheelTurn(ScreenPoint(121, 81), -3),
+        WheelTurn(ScreenPoint(121, 81), -2),
+    )
     action = PointerAction(
         id="a", tool="pointer", instruction="Select", window=7, area=Look(x=100, y=50, w=200, h=100)
     )
@@ -1618,43 +1617,37 @@ def test_pointer_window_and_area_record_real_input(rig):
     assert f"pointer:Select:{Rect(100,50,200,100)}:3" in rig.thin.calls
     line = next(line for line in news.results if "left press" in line)
     assert line.count("left press") == 1
-    assert "(120, 80)" in line and "scrolled down 5 ticks" in line
+    assert "left press at pixel (" in line
+    assert "5 scroll ticks down at pixel (" in line
 
 
-def test_pointer_lets_the_cursor_cross_outside_the_area_before_a_press_inside(rig):
+def test_a_desktop_with_a_trace_folder_traces_each_pointer_step_there(monkeypatch, tmp_path):
+    made = Rig(load_fakes(monkeypatch), monkeypatch)
+    made.desktop = Desktop(made.adapter, ADDRESS, 3.0, 1.0, 4, 3, 1.0, trace_dir=tmp_path / "pointer")
+    made.desktop.open()
+    try:
+        made.thin.ends_with = PointerHow.COMPLETE
+        submit(made, pointer("a", "Click the title field"))
+        made.settle()
+        assert [trace.directory for trace in made.thin.traces] == [tmp_path / "pointer" / "a"]
+    finally:
+        made.desktop.close()
+
+
+def test_a_pointer_with_only_a_window_passes_the_window_to_dexter(rig):
+    rig.screen.windows = (WindowInfo(7, "Editor", "Draft", Rect(50, 40, 500, 300)),)
     rig.thin.ends_with = PointerHow.COMPLETE
-    rig.thin.commands = [
-        MouseCommand(ScreenPoint(20, 20), False, False, 0),
-        MouseCommand(ScreenPoint(150, 70), True, False, 0),
-    ]
-    action = PointerAction(
-        id="a", tool="pointer", instruction="Select", area=Look(x=130, y=50, w=200, h=100)
-    )
-    submit(rig, action)
-    news = rig.settle()
-    assert news.last.held is None
-    assert len([event for event in rig.screen.events if event[0] == "apply"]) == 2
+    submit(rig, PointerAction(id="a", tool="pointer", instruction="Select", window=7))
+    assert rig.settle().last.held is None
+    assert "pointer:Select:7:3" in rig.thin.calls
 
 
 def test_an_unknown_key_name_is_refused_before_anything_plays(rig):
     observation = rig.desktop.observe(WAIT_S)
-    bad = PressKeyAction(id="b", tool="press_key", keys=["escape"])
-    with pytest.raises(ActionRefused, match="unknown key 'escape'"):
+    bad = PressKeyAction(id="b", tool="press_key", keys=["notakey"])
+    with pytest.raises(ActionRefused, match="unknown key"):
         rig.desktop.apply(Submit(kind="submit", actions=[typing("a", "AB"), bad]), observation)
     assert rig.typed() == []
-
-
-def test_pointer_refuses_a_press_outside_the_area_before_input(rig):
-    rig.screen.windows = (WindowInfo(7, "Editor", "Draft", Rect(50, 40, 500, 300)),)
-    rig.thin.ends_with = PointerHow.COMPLETE
-    area = Look(x=130, y=50, w=200, h=100)
-    action = PointerAction(id="a", tool="pointer", instruction="Select", window=7, area=area)
-    submit(rig, action, typing("b", "Draft"))
-    news = rig.settle()
-    assert news.last.held == "a"
-    assert not [event for event in rig.screen.events if event[0] == "apply"]
-    assert rig.typed() == []
-    assert len(rig.thin.end_rules) == 1
 
 
 def test_pointer_timeout_after_press_reports_input_without_replay(rig):
@@ -1662,117 +1655,8 @@ def test_pointer_timeout_after_press_reports_input_without_replay(rig):
     submit(rig, pointer("a", "Drag"))
     news = rig.settle()
     assert news.last.held == "a"
-    assert any("left press at (120, 80)" in line for line in news.results)
+    assert any("timed out" in line and "left press at pixel (" in line for line in news.results)
     assert len(rig.thin.end_rules) == 1
-
-
-class PointerClock:
-    def __init__(self) -> None:
-        self.now = 100.0
-
-    def monotonic(self) -> float:
-        return self.now
-
-
-HOVER = MouseCommand(ScreenPoint(110, 70), False, False, 0)
-PRESS = MouseCommand(ScreenPoint(120, 80), True, False, 0)
-
-
-def test_idle_timeout_stops_before_a_late_press_and_retries(rig, monkeypatch):
-    clock = PointerClock()
-    monkeypatch.setattr(pointer_module, "time", clock)
-    rig.thin.ends_with = PointerHow.COMPLETE
-    rig.thin.commands = []
-    play = rig.thin.play_pointer
-
-    def run(instruction, view, timeout, stopped, end):
-        assert timeout == 3
-        first = not rig.thin.end_rules
-        result = play(instruction, view, timeout, stopped, end)
-        rig.thin.desktop.apply(HOVER)
-        if first:
-            clock.now += 1
-        rig.thin.desktop.apply(PRESS)
-        return result
-
-    monkeypatch.setattr(rig.thin, "play_pointer", run)
-    submit(rig, pointer("a", "Click"))
-    assert rig.settle().last.held is None
-    assert len(rig.thin.end_rules) == 2
-    assert [event[1] for event in rig.screen.events if event[0] == "apply"] == [HOVER, HOVER, PRESS]
-
-
-def test_the_idle_timeout_counts_from_the_first_answer_of_a_slow_model(rig, monkeypatch):
-    clock = PointerClock()
-    monkeypatch.setattr(pointer_module, "time", clock)
-    rig.thin.ends_with = PointerHow.COMPLETE
-    rig.thin.commands = []
-    play = rig.thin.play_pointer
-
-    def run(instruction, view, timeout, stopped, end):
-        result = play(instruction, view, timeout, stopped, end)
-        clock.now += 2
-        assert not stopped.is_set()
-        rig.thin.desktop.apply(HOVER)
-        assert stopped.deadline == clock.now + 1
-        clock.now += 0.5
-        rig.thin.desktop.apply(PRESS)
-        return result
-
-    monkeypatch.setattr(rig.thin, "play_pointer", run)
-    submit(rig, pointer("a", "Click"))
-    news = rig.settle()
-    assert news.last.held is None
-    assert len(rig.thin.end_rules) == 1
-    assert any("left press at (120, 80)" in line for line in news.results)
-
-
-def test_an_attempt_with_no_answer_waits_the_whole_timeout():
-    stopped = threading.Event()
-    attempt = pointer_module.Attempt(stopped, 0.01, Rect(0, 0, 100, 100))
-    assert not attempt.wait(0.05)
-    attempt.answered()
-    assert attempt.wait(0.05)
-    assert attempt.expired
-
-
-def test_drag_can_continue_after_the_idle_deadline_inside_a_clipped_window(rig, monkeypatch):
-    rig.screen.windows = (WindowInfo(7, "Editor", "Draft", Rect(-50, 40, 500, 300)),)
-    rig.thin.ends_with = PointerHow.COMPLETE
-    play = rig.thin.play_pointer
-
-    def run(instruction, view, timeout, stopped, end):
-        result = play(instruction, view, timeout, stopped, end)
-        stopped.answered()
-        stopped.deadline -= 1
-        assert not stopped.is_set()
-        rig.thin.desktop.apply(MouseCommand(ScreenPoint(140, 90), True, False, 0))
-        return result
-
-    monkeypatch.setattr(rig.thin, "play_pointer", run)
-    submit(rig, PointerAction(id="a", tool="pointer", instruction="Drag", window=7))
-    assert rig.settle().last.held is None
-    assert f"pointer:Drag:{Rect(0,40,450,300)}:3" in rig.thin.calls
-    assert len([event for event in rig.screen.events if event[0] == "apply"]) == 2
-
-
-def test_an_action_hold_opens_only_after_every_reason_is_released():
-    hold = desktop_module.ActionHold()
-    hold.hold(desktop_module.QUESTION_HOLD)
-    hold.hold(desktop_module.TYPING_HOLD)
-    hold.release(desktop_module.TYPING_HOLD)
-
-    assert not hold.released.is_set()
-
-    stopped = threading.Event()
-    stopped.set()
-    with pytest.raises(desktop_module.ActionHeld, match="an answer to the question"):
-        hold.wait(stopped)
-
-    hold.release(desktop_module.QUESTION_HOLD)
-
-    assert hold.released.is_set()
-    hold.wait(threading.Event())
 
 
 SCREEN = Rect(0, 0, 160, 100)
@@ -1806,19 +1690,3 @@ def test_a_wait_ends_once_the_screen_changed_and_then_stayed_still(rig, monkeypa
 def test_a_wait_on_a_screen_that_never_changes_runs_its_full_time(rig, monkeypatch):
     monkeypatch.setattr(rig.thin, "frame", lambda view: jpeg_filled(SCREEN, "white"))
     assert timed_wait(rig, 1.5) >= 1.5
-
-
-def test_capture_noise_is_not_a_screen_change(rig):
-    view = Rect(0, 0, 40, 30)
-    gray = jpeg_filled(view, (120, 120, 120))
-    assert not desktop_module.screen_changed(gray, jpeg_filled(view, (124, 124, 124)))
-    assert desktop_module.screen_changed(gray, jpeg_filled(view, "black"))
-
-
-def test_a_change_to_a_tiny_part_of_the_screen_is_not_a_screen_change(rig):
-    view = Rect(0, 0, 400, 300)
-    image = Image.new("RGB", (view.w, view.h), "white")
-    image.paste("black", (0, 0, 20, 10))
-    buffer = io.BytesIO()
-    image.save(buffer, format="JPEG")
-    assert not desktop_module.screen_changed(jpeg_filled(view, "white"), buffer.getvalue())

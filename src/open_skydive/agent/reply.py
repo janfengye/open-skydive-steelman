@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal, Self
 from dexter_client import MAX_WAIT_S
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
-ActionId = Annotated[str, Field(min_length=1)]
+ActionId = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")]
 Text = Annotated[str, Field(min_length=1)]
 Pixel = Annotated[int, Field(strict=True)]
 

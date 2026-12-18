@@ -76,22 +76,21 @@ A question pauses execution and keeps the queued steps. The agent can wait for y
 
 The panel, notices and caption are left out of Dexter's screen capture, so neither model sees them. Every app window ignores the mouse. In `adapters/panel_mouse.py`, an event tap hands your own clicks on panel controls to the panel and lets Dexter's clicks pass to the app below.
 
-Typing in the panel holds keyboard actions until focus returns. Muting turns off listening while work continues. Pressing Escape twice stops the task, releases held input and turns off listening. Late transcripts cannot restart the task.
+Typing in the panel pauses the batch until focus returns. Muting turns off listening while work continues. Pressing Escape twice stops the task, releases held input and turns off listening. Late transcripts cannot restart the task.
 
 After completion or Stop, you can say “Make them bigger” and still refer to the boxes. For long conversations, a background request summarizes older completed exchanges. It replaces only the matching history prefix, preserving corrections that arrived meanwhile. Choose New conversation from the tray while idle to clear that history.
 
 ## Finding out what happened
 
-`session_record.py` groups activity by idle time independently of conversation history. In `tmp/sessions/` by default, follow `instruction_seq`, `call_id` and action ids in `events.jsonl` to connect speech, proposals and execution. Recordings can include private screenshots, audio and typed text.
+`session_record.py` groups activity by idle time independently of conversation history. In `tmp/sessions/` by default, follow `instruction_seq`, `call_id` and action ids in `events.jsonl` to connect speech, proposals and execution. Dexter writes what its model saw for each pointer step to `pointer_frames/<task>/<action id>/`. Recordings can include private screenshots, audio and typed text.
 
 The drawing test in `tests/agent/test_task.py` allows five simultaneous requests to exercise all 120 reply orders. It checks the resulting action queue for one drawing without repeated drags. A live test answers a different question. Can you see useful work start while you are still talking and steer it to the result you wanted?
 
 ## Where Dexter fits
 
-Dexter owns the session implementation, batch player and low-level Mac input. Use the editable packages from the pinned `dexter/` submodule. Change shared behavior in Dexter first.
+Dexter owns the session implementation, batch player and low-level Mac input. That covers pointer tries, the idle cap, the view guard, batch pauses, the settled wait, key name checks and the pointer trace. Use the editable packages from the pinned `dexter/` submodule. Change shared behavior in Dexter first, and never wrap Dexter's classes. Import Dexter only through `dexter_client` and the adapter package. An import contract in `pyproject.toml` and `tests/test_dependencies.py` enforce it.
 
-- `desktop.py` opens and closes the session and coordinates observations, approvals and input holds.
-- `pointer.py` handles pointer bounds, timeouts and retries. A press or scroll prevents an automatic retry.
+- `desktop.py` opens and closes the session, turns planner replies into Dexter actions, and coordinates observations, approvals and pauses.
 - `adapters/mac.py` handles focus, shortcuts and input monitoring. It requests Dexter permissions through the adapter. The microphone requests its own permission.
 
 To update the pin, fetch in `dexter/` and check out the intended commit there. Run `uv sync`, `uv run pytest` and `uv run lint-imports` from the project root. Stage the pin with `git add dexter` and commit it after the checks pass.

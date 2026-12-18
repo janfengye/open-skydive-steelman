@@ -7,7 +7,7 @@ from typing import Any, Protocol
 import AppKit as _AppKit
 import Quartz as _Quartz
 from dexter_adapter_mac import MacAdapter
-from dexter_client.permissions import ensure_permissions
+from dexter_client import ensure_permissions
 from pynput import keyboard
 from PySide6.QtCore import QCoreApplication, QObject, QThread, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QWindow

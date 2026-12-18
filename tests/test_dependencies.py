@@ -1,3 +1,4 @@
+import ast
 import importlib
 import importlib.util
 import subprocess
@@ -64,3 +65,25 @@ def test_the_base_app_loads_no_optional_speech_library():
         [sys.executable, "-c", script], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == "[]"
+
+
+DEXTER_PUBLIC_PACKAGES = ("dexter_client", "dexter_adapter_mac")
+
+
+def dexter_submodule_imports(path: Path) -> list[str]:
+    found = []
+    for node in ast.walk(ast.parse(path.read_text())):
+        names = [node.module] if isinstance(node, ast.ImportFrom) and node.module else []
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        found += [n for n in names if n.split(".")[0] in DEXTER_PUBLIC_PACKAGES and "." in n]
+    return found
+
+
+def test_the_app_imports_dexter_packages_only_at_their_top_level():
+    offenders = {
+        str(path.relative_to(CHECKOUT)): names
+        for path in (CHECKOUT / "src").rglob("*.py")
+        if (names := dexter_submodule_imports(path))
+    }
+    assert offenders == {}

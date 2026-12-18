@@ -1,8 +1,14 @@
 from collections.abc import Callable
 
-from dexter_client import Discovery, ServerAddress
-from dexter_client.discovery import discover
-from vla_client.session import ApiError, HostedApi, ModelInfo, ModelState
+from dexter_client import (
+    ApiError,
+    Discovery,
+    ModelInfo,
+    ModelState,
+    ServerAddress,
+    discover,
+    hosted_models,
+)
 
 OFF_TEXT = "Dexter is off because DEXTER_SERVER_URL is not set. The agent clicks by pixel."
 BY_PIXEL_UNTIL = "The agent clicks by pixel until"
@@ -11,14 +17,10 @@ ListModels = Callable[[ServerAddress], list[ModelInfo]]
 Find = Callable[[str, str | None], Discovery]
 
 
-def list_hosted_models(address: ServerAddress) -> list[ModelInfo]:
-    return HostedApi(address.url, str(address.key)).models()
-
-
 def check_dexter(
     address: ServerAddress | None,
     *,
-    list_models: ListModels = list_hosted_models,
+    list_models: ListModels = hosted_models,
     find: Find = discover,
 ) -> str | None:
     if address is None:

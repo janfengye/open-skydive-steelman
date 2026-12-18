@@ -120,6 +120,12 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def require_idle_within_timeout(self) -> "Settings":
+        if self.dexter_idle_timeout_s > self.dexter_pointer_timeout_s:
+            raise ValueError("dexter_idle_timeout_s must be at most dexter_pointer_timeout_s")
+        return self
+
+    @model_validator(mode="after")
     def require_dexter_address(self) -> "Settings":
         try:
             if self.dexter_address is None:

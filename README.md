@@ -73,10 +73,10 @@ Set `DEXTER_SERVER_URL` to `ws://127.0.0.1:8765/ws` to use this server. The MLX 
 - `OPENAI_MODEL` is the model name or gateway alias. The model must accept screenshots.
 - `OPENAI_MODEL_PARAMS` is a JSON object of extra request fields. It cannot hold `model`, `input`, `store`, `include` or `text`.
 - `DEXTER_SERVER_URL` is the Dexter-1 server. Leave it empty to work without Dexter. `DEXTER_API_KEY` is its key. An `https://` address needs a key. At startup the app checks Dexter in the background and shows a bubble when it is off, not answering or still starting.
-- `DEXTER_POINTER_TIMEOUT_S` limits each pointer attempt to two seconds by default. `DEXTER_IDLE_TIMEOUT_S` stops it when half a second passes after the model's first answer without a press or scroll. The time the server takes to give that first answer does not count.
-- `DEXTER_POINTER_RETRIES` allows four retries after a timeout with no press or scroll.
-- `DEXTER_IDLE_REPLAYS` allows three retries when Dexter reports completion without a press or scroll. 
-- `WAIT_STILL_S` ends a planner's wait early once the screen has changed and then stayed still for one second by default. If the screen never changes, the wait runs its full time.
+- `DEXTER_POINTER_TIMEOUT_S` limits each pointer try to two seconds by default. `DEXTER_IDLE_TIMEOUT_S` stops it when half a second passes after the model's first answer without a press or scroll. The time the server takes to give that first answer does not count. It must not be longer than `DEXTER_POINTER_TIMEOUT_S`.
+- `DEXTER_POINTER_RETRIES` allows four more tries after a try that times out with no press or scroll.
+- `DEXTER_IDLE_REPLAYS` allows three more tries after a try that Dexter reports complete with no press or scroll.
+- `WAIT_STILL_S` ends a planner's wait early once the screen has changed and then stayed still for one second by default. If the screen never changes, or the wait is shorter than `WAIT_STILL_S`, the wait runs its full time.
 - `MODEL_RETRIES` is how many times a failed model request is sent again.
 - `MAX_MODEL_CALLS` is how many model requests can run at once. The default is 2.
 - `LOOKAHEAD_STEPS` is how many actions are left in a batch when the agent starts to plan the next steps. The default is 1. A batch of only that many actions gets no early planning.

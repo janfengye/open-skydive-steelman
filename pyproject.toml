@@ -91,6 +91,13 @@ source_modules = ["open_skydive"]
 forbidden_modules = ["steel_agent", "steel_vla_client", "steel_vla_protocol", "agent_protocol"]
 allow_indirect_imports = true
 
+[[tool.importlinter.contracts]]
+name = "open_skydive uses Dexter only through dexter_client and the adapter package"
+type = "forbidden"
+source_modules = ["open_skydive"]
+forbidden_modules = ["vla_client", "vla_protocol"]
+allow_indirect_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--import-mode=importlib"

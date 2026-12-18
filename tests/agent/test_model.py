@@ -1,7 +1,7 @@
 import asyncio
 import json
-from email.utils import format_datetime
 from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 
 import httpx
@@ -12,11 +12,11 @@ from open_skydive.agent.model import (
     RESERVED_MODEL_PARAMS,
     Model,
     ModelError,
+    ModelReply,
+    Purpose,
     ReplyCut,
     Verdict,
     VerdictReading,
-    ModelReply,
-    Purpose,
 )
 from open_skydive.settings import Settings
 

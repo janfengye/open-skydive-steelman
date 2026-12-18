@@ -17,6 +17,7 @@ SUMMARY_FILE = "session.json"
 EVENTS_FILE = "events.jsonl"
 LOG_FILE = "app.log"
 IMAGES_DIR = "images"
+POINTER_DIR = "pointer_frames"
 AUDIO_DIR = "audio"
 IMAGE_NAME_CHARS = 16
 LOG_FORMAT = "%(asctime)s %(name)s %(levelname)s %(message)s"
@@ -158,6 +159,10 @@ class TaskRecord:
 
     def image(self, jpeg: bytes) -> str:
         return self.session.image(jpeg)
+
+    @property
+    def pointer_dir(self) -> Path:
+        return self.session.folder / POINTER_DIR / self.task_id
 
 
 class Sequences:

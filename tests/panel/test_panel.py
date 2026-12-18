@@ -475,7 +475,9 @@ def test_the_tooltip_names_the_work_then_the_voice(panel):
     panel.set_voice(VoiceState.HEARING)
     panel.set_work(WorkState.THINKING)
 
-    assert find_item(panel.input_window, "orbTooltipText").property("text") == "Thinking, hearing you"
+    assert (
+        find_item(panel.input_window, "orbTooltipText").property("text") == "Thinking, hearing you"
+    )
 
 
 @pytest.mark.parametrize(("work", "name"), WORK_NAMES)
@@ -595,7 +597,10 @@ def test_a_long_notice_shows_in_full(qtbot, panel):
     assert label.property("truncated") is False
 
 
-@pytest.mark.parametrize(("work", "spins"), [(work, work in (WorkState.THINKING, WorkState.ACTING)) for work in WorkState])
+@pytest.mark.parametrize(
+    ("work", "spins"),
+    [(work, work in (WorkState.THINKING, WorkState.ACTING)) for work in WorkState],
+)
 def test_only_thinking_and_acting_spin(panel, work, spins):
     panel.set_work(work)
 

@@ -105,3 +105,8 @@ def test_usage_totals_add_up_per_purpose_and_land_in_the_summary_file(tmp_path):
         "reasoning_tokens": None,
     }
     assert not list(record.folder.glob("*.tmp"))
+
+
+def test_a_task_traces_its_pointers_under_the_session_folder(tmp_path):
+    record = TaskRecord(SessionRecord(tmp_path / "session", {}, Clock()), "task-1")
+    assert record.pointer_dir == tmp_path / "session" / "pointer_frames" / "task-1"

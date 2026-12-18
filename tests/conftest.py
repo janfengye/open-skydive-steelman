@@ -1,6 +1,7 @@
 import time
 
 import pytest
+from dexter_client import MouseButton, Press, ScreenPoint
 
 from open_skydive.session_record import SessionRecord, TaskRecord
 
@@ -12,18 +13,7 @@ def task_record(tmp_path):
 
 @pytest.fixture
 def pointer_input():
-    from vla_client.screen import MouseCommand, ScreenPoint
-
     def enable(thin):
-        play = thin.play_pointer
-        thin.commands = [MouseCommand(ScreenPoint(120, 80), True, False, 0)]
-
-        def run(*args):
-            end = play(*args)
-            for command in thin.commands:
-                thin.desktop.apply(command)
-            return end
-
-        thin.play_pointer = run
+        thin.end_presses = (Press(ScreenPoint(120, 80), MouseButton.LEFT),)
 
     return enable

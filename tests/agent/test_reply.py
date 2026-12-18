@@ -146,6 +146,14 @@ def test_malformed_final_action_rejects_the_whole_reply():
         parse_reply(text)
 
 
+@pytest.mark.parametrize("bad", ["../a", "a b", ".a", "a/b", ""])
+def test_an_action_id_must_name_a_folder(bad):
+    text = submit_text({"id": bad, "plan_item_id": "goal", "tool": "type", "text": "one"})
+
+    with pytest.raises(ReplyError, match="id"):
+        parse_reply(text)
+
+
 def test_duplicate_ids_in_a_submit_are_rejected():
     text = submit_text(
         {"id": "a", "plan_item_id": "goal", "tool": "type", "text": "one"},

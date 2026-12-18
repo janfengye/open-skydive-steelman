@@ -1499,6 +1499,42 @@ def test_quit_that_times_out_shows_a_notice_and_still_exits_qt_with_a_failure_co
     assert any("did not end within" in notice for notice in rig.panel.notices)
 
 
+def test_quit_after_stop_waits_for_the_stopping_task_and_reports_it_stuck(rig, monkeypatch):
+    monkeypatch.setattr(app_module, "SHUTDOWN_WAIT_S", 0.2)
+    rig.app.submit("open notes")
+    release = threading.Event()
+    rig.tasks[0].hang = release
+    rig.app.stop()
+
+    rig.app.quit()
+    release.set()
+
+    assert rig.exits == [1]
+    assert any("did not end within" in notice for notice in rig.panel.notices)
+
+
+def test_a_task_that_ends_after_quit_leaves_the_panel_and_the_sessions_alone(
+    rig, monkeypatch, qtbot
+):
+    monkeypatch.setattr(app_module, "SHUTDOWN_WAIT_S", 0.2)
+    rig.app.submit("open notes")
+    release = threading.Event()
+    rig.tasks[0].hang = release
+    rig.app.stop()
+    rig.app.quit()
+    works = list(rig.panel.works)
+    sessions = sorted(rig.sessions.iterdir())
+
+    with qtbot.waitSignal(rig.app.run_ended, timeout=5000):
+        release.set()
+    QCoreApplication.processEvents()
+
+    assert rig.panel.works == works
+    assert sorted(rig.sessions.iterdir()) == sessions
+    events = (sessions[0] / "events.jsonl").read_text()
+    assert '"kind": "task_end"' in events
+
+
 def test_quit_exits_qt_even_when_stop_raises(rig, monkeypatch):
     monkeypatch.setattr(app_module, "SHUTDOWN_WAIT_S", 0.2)
     rig.app.submit("open notes")
@@ -2025,6 +2061,7 @@ def real_desktop(dexter):
         4,
         3,
         1.0,
+        trace_dir=None,
     )
 
 

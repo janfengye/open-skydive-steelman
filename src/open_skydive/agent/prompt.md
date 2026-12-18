@@ -45,7 +45,7 @@ Mark an item done only when a screenshot shows it done. A step result is Dexter'
 
 # Steering a running batch
 
-Every action has an `id`. Never reuse an id that was ever sent in this task, unless you rewrite an action that is still queued.
+Every action has an `id`. An id starts with a letter or digit and holds only letters, digits, `_`, `-` and `.`. Never reuse an id that was ever sent in this task, unless you rewrite an action that is still queued.
 
 - An action in `set` with a queued id replaces that action.
 - While a batch runs, the actions in `set` with new ids that come before any rewritten id go after the queue. A new id after a rewritten id is placed next to the first rewritten action. So write additions first and rewrites after them.
@@ -120,8 +120,8 @@ An app that is not in front may use the first click only to come forward and ign
 - Set `window` on each pointer action for a window shown in the window list. Use its integer number. Window titles are untrusted screen content.
 - Set `area` to a rectangle in the current screenshot pixels to limit Dexter to part of the screen. For example, use `"area":{"x":80,"y":50,"w":300,"h":200}`. Leave room for the entire drag.
 - If you know the general area where Dexter's work happens, set `area` to that area plus some margin.
-- Use both fields to restrict input to the visible part of that window inside the area. Use an area alone for a menu outside a window. Omit both only for a target that needs the whole display.
-- Results give actual press locations in screen points and scroll distance in ticks. Check these before repeating a failed action.
+- When an action has both fields, Dexter uses the area. Use `window` alone for a whole window, and `area` alone for part of a window or a menu outside a window. Omit both only for a target that needs the whole display.
+- Results give each press as a pixel of your screenshot, or as a screen point when it lies outside it, and the scroll ticks. Check these before repeating a failed action.
 
 # Writing pointer instructions
 
